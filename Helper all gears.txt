@@ -1,0 +1,1572 @@
+-- =====================================================================
+-- X7 Helper – FINAL with image saving + Ronaldo
+-- =====================================================================
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+
+local Player = Players.LocalPlayer
+local PlayerGui = Player:WaitForChild("PlayerGui")
+
+-- =====================================================================
+-- CONFIG (lightweight save)
+-- =====================================================================
+local Config = { data = {} }
+function Config.get(key, default)
+    return Config.data[key] ~= nil and Config.data[key] or default
+end
+function Config.set(key, value)
+    Config.data[key] = value
+end
+
+-- =====================================================================
+-- REMOTE RESOLVER (for Aimbot)
+-- =====================================================================
+_G._FH_NET = _G._FH_NET or {}
+_G._FH_UseItemRemote = nil
+
+_G._FH_ResolveUseItemRemote = _G._FH_ResolveUseItemRemote or function()
+    local cached = _G._FH_UseItemRemote
+    if typeof(cached) == "Instance" and cached.Parent then return cached end
+    local nm = _G._FH_NET
+    if nm and typeof(nm.UseItem) == "Instance" and nm.UseItem.Parent then
+        _G._FH_UseItemRemote = nm.UseItem
+        return nm.UseItem
+    end
+    local _getconnections = getconnections
+    local _getconstants = (debug and debug.getconstants) or getconstants
+    if type(_getconnections) ~= "function" or type(_getconstants) ~= "function" then return nil end
+    local ok, netFolder = pcall(function()
+        return game:GetService("ReplicatedStorage"):WaitForChild("Packages", 15):WaitForChild("Net", 15)
+    end)
+    if not ok or not netFolder then return nil end
+    local found
+    for _, r in ipairs(netFolder:GetChildren()) do
+        if r:IsA("RemoteEvent") and not found then
+            local okc, conns = pcall(_getconnections, r.OnClientEvent)
+            if okc and conns then
+                for _, c in ipairs(conns) do
+                    if type(c.Function) == "function" then
+                        local okk, consts = pcall(_getconstants, c.Function)
+                        if okk and consts then
+                            for _, k in ipairs(consts) do
+                                if k == "PaintballHitted" then
+                                    found = r
+                                    break
+                                end
+                            end
+                        end
+                    end
+                    if found then break end
+                end
+            end
+        end
+        if found then break end
+    end
+    if found then
+        _G._FH_UseItemRemote = found
+        _G._FH_NET.UseItem = found
+    end
+    return found
+end
+
+-- =====================================================================
+-- FEATURE 1: Auto Destroy Turret (Gamma Hub exact)
+-- =====================================================================
+local AutoTurret = (function()
+    local cloneref = cloneref or function(o) return o end
+    local Players  = cloneref(game:GetService("Players"))
+    local Workspace = cloneref(game:GetService("Workspace"))
+    local lp = Players.LocalPlayer
+    local autoTurretEnabled  = false
+    local turretConns        = {}
+    local turretLoopRunning  = false
+    local turretAttackBusy   = setmetatable({}, { __mode = "k" })
+    local turretAttackQueued = setmetatable({}, { __mode = "k" })
+    local turretAttackCD     = setmetatable({}, { __mode = "k" })
+    local turretAttackActive = false
+    local RETRY_DELAY        = 0.3
+
+    local function isEnemyTurret(obj)
+        if not obj or not obj:IsA("BasePart") then return false end
+        local ownerId = obj.Name:match("^Sentry_(%d+)$")
+        return ownerId ~= nil and ownerId ~= tostring(lp.UserId)
+    end
+
+    local function setTurretNoClip(turret)
+        if not isEnemyTurret(turret) then return end
+        pcall(function() turret.CanCollide = false end)
+    end
+
+    local function getTurretTimeLabel(turret)
+        if not turret or not turret.Parent then return nil end
+        local sf  = turret:FindFirstChild("SetupFrame")
+        local mf  = sf and sf:FindFirstChild("MainFrame")
+        local lbl = mf and mf:FindFirstChild("Time")
+        if lbl and lbl:IsA("TextLabel") then return lbl end
+        return nil
+    end
+
+    local function shouldAttackTurret(turret)
+        if not lp then return false end
+        if lp:GetAttribute("Stealing") ~= nil then return false end
+        if not isEnemyTurret(turret) then return false end
+        setTurretNoClip(turret)
+        local lbl = getTurretTimeLabel(turret)
+        if not lbl then return false end
+        local ok, text = pcall(function() return lbl.Text end)
+        if not ok then return false end
+        text = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        return text ~= "" and string.find(text, "^%d+s!$") ~= nil
+    end
+
+    local function bringTurretInFront(turret, hrp)
+        if not turret or not hrp then return end
+        local fwd = hrp.CFrame.LookVector
+        local pos = hrp.Position + fwd * 4 + Vector3.new(0, 1.2, 0)
+        local cf  = CFrame.lookAt(pos, pos + fwd)
+        pcall(function()
+            hrp.Velocity     = Vector3.zero
+            turret.RotVelocity  = Vector3.zero
+        end)
+        pcall(function() turret.CFrame = cf end)
+    end
+
+    local function attackTurret(turret)
+        local now = os.clock()
+        if turretAttackBusy[turret] or turretAttackQueued[turret]
+        or turretAttackActive or not shouldAttackTurret(turret) then return end
+        if (turretAttackCD[turret] or 0) > now then return end
+        turretAttackQueued[turret] = true
+        turretAttackCD[turret]     = now + RETRY_DELAY
+
+        task.spawn(function()
+            turretAttackQueued[turret] = nil
+            if turretAttackActive or turretAttackBusy[turret]
+            or not shouldAttackTurret(turret) then return end
+            turretAttackActive       = true
+            turretAttackBusy[turret] = true
+
+            pcall(function()
+                local attempts = 0
+                while attempts < 12 and autoTurretEnabled do
+                    if not turret or not turret.Parent or not shouldAttackTurret(turret) then break end
+                    local char = lp.Character
+                    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+                    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+                    if not hrp or not hum or hum.Health <= 0 then break end
+                    local okD, dist = pcall(function() return (turret.Position - hrp.Position).Magnitude end)
+                    if okD and dist > 220 then break end
+                    setTurretNoClip(turret)
+                    bringTurretInFront(turret, hrp)
+                    if not turret or not turret.Parent or not shouldAttackTurret(turret) then break end
+                    local bp  = lp:FindFirstChild("Backpack")
+                    local bat = char:FindFirstChild("Bat") or (bp and bp:FindFirstChild("Bat"))
+                    if bat and bat.Parent ~= char then
+                        pcall(function() hum:EquipTool(bat) end)
+                    end
+                    bat = char:FindFirstChild("Bat") or bat
+                    if bat then pcall(function() bat:Activate() end) end
+                    task.wait(0.03)
+                    if turret and turret.Parent and shouldAttackTurret(turret) then
+                        setTurretNoClip(turret)
+                        bringTurretInFront(turret, hrp)
+                    end
+                    attempts = attempts + 1
+                    task.wait(0.09)
+                end
+            end)
+
+            turretAttackBusy[turret] = nil
+            turretAttackActive       = false
+        end)
+    end
+
+    local function disconnectAll()
+        for _, c in ipairs(turretConns) do pcall(function() c:Disconnect() end) end
+        turretConns = {}
+    end
+
+    local function startAutoTurret()
+        disconnectAll()
+        table.insert(turretConns, Workspace.DescendantAdded:Connect(function(obj)
+            if isEnemyTurret(obj) then setTurretNoClip(obj) end
+            if autoTurretEnabled and shouldAttackTurret(obj) then
+                task.defer(attackTurret, obj)
+            end
+        end))
+        if not turretLoopRunning then
+            turretLoopRunning = true
+            task.spawn(function()
+                while autoTurretEnabled do
+                    task.wait(0.4)
+                    for _, obj in ipairs(Workspace:GetChildren()) do
+                        if isEnemyTurret(obj) then setTurretNoClip(obj) end
+                        if autoTurretEnabled and shouldAttackTurret(obj) then attackTurret(obj) end
+                    end
+                end
+                turretLoopRunning = false
+            end)
+        end
+    end
+
+    local M = {}
+    function M.set(state)
+        autoTurretEnabled = state
+        if state then startAutoTurret() else disconnectAll() end
+    end
+    return M
+end)()
+
+-- =====================================================================
+-- FEATURE 2: Anti Gummy Bear (fixed)
+-- =====================================================================
+local AntiGummy = {
+    enabled = false,
+    conn = nil,
+    antiGummyRespawnGraceUntil = 0,
+    setAntiGummy = function(self, on)
+        self.enabled = on
+        if on then
+            for _, obj in ipairs(Workspace:GetChildren()) do
+                if obj.Name == "GummyBear" then obj:Destroy() end
+            end
+            self.conn = Workspace.ChildAdded:Connect(function(c)
+                if self.enabled and c.Name == "GummyBear" then c:Destroy() end
+            end)
+            Player.CharacterAdded:Connect(function(char)
+                local hum = char:WaitForChild("Humanoid", 5)
+                if hum then
+                    self.antiGummyRespawnGraceUntil = tick() + 1.5
+                end
+            end)
+            task.spawn(function()
+                while self.enabled do
+                    task.wait(0.1)
+                    local char = Player.Character
+                    if not char then continue end
+                    local hum = char:FindFirstChildOfClass("Humanoid")
+                    local hrp = char:FindFirstChild("HumanoidRootPart")
+                    if not hum or not hrp then continue end
+                    if tick() >= self.antiGummyRespawnGraceUntil then
+                        for _, inst in ipairs({ Player, char }) do
+                            if inst then
+                                if inst:GetAttribute("BlockTools") ~= nil and inst:GetAttribute("BlockTools") ~= false then
+                                    inst:SetAttribute("BlockTools", false)
+                                end
+                                if inst:GetAttribute("Web") ~= nil and inst:GetAttribute("Web") ~= false then
+                                    inst:SetAttribute("Web", false)
+                                end
+                            end
+                        end
+                        if char:GetAttribute("BackpackReady") == false then
+                            char:SetAttribute("BackpackReady", true)
+                        end
+                    end
+                end
+            end)
+        else
+            if self.conn then self.conn:Disconnect(); self.conn = nil end
+        end
+    end
+}
+
+-- =====================================================================
+-- FEATURE 3: Aimbot (Laser Cape range 2x)
+-- =====================================================================
+local Aimbot = {
+    enabled = false,
+    conns = {},
+    lastShot = 0,
+    set = function(self, on)
+        self.enabled = on
+        if on then
+            for _, c in ipairs(self.conns) do c:Disconnect() end
+            self.conns = {}
+            table.insert(self.conns, UserInputService.InputBegan:Connect(function(inp, gpe)
+                if gpe then return end
+                if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+                    self:tryShoot()
+                end
+            end))
+            local char = Player.Character
+            if char then
+                local tool = char:FindFirstChildOfClass("Tool")
+                if tool then
+                    table.insert(self.conns, tool.Activated:Connect(function()
+                        self:tryShoot()
+                    end))
+                end
+                table.insert(self.conns, char.ChildAdded:Connect(function(c)
+                    if c:IsA("Tool") then
+                        table.insert(self.conns, c.Activated:Connect(function()
+                            self:tryShoot()
+                        end))
+                    end
+                end))
+            end
+        else
+            for _, c in ipairs(self.conns) do c:Disconnect() end
+            self.conns = {}
+        end
+    end,
+    tryShoot = function(self)
+        if not self.enabled then return end
+        local now = tick()
+        if now - self.lastShot < 0.04 then return end
+        self.lastShot = now
+        local tool = Player.Character and Player.Character:FindFirstChildOfClass("Tool")
+        if not tool then return end
+        local valid = false
+        local maxDist = 800
+        for _, name in ipairs({"Web Slinger", "Laser Cape", "Paintball Gun"}) do
+            if tool.Name == name then
+                valid = true
+                if name == "Laser Cape" then maxDist = 1600 end
+                break
+            end
+        end
+        if not valid then return end
+        local remote = _G._FH_ResolveUseItemRemote()
+        if not remote then return end
+        local hrp = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        local closest, best = nil, maxDist
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= Player then
+                local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+                if r then
+                    local d = (r.Position - hrp.Position).Magnitude
+                    if d < best then best = d; closest = r end
+                end
+            end
+        end
+        if closest then
+            remote:FireServer(closest.Position + Vector3.new(0,0.5,0), closest)
+        end
+    end
+}
+
+-- =====================================================================
+-- FEATURE 4: Giant Potion Speed
+-- =====================================================================
+local GiantSpeed = {
+    enabled = false,
+    conn = nil,
+    speed = 34,
+    set = function(self, on)
+        self.enabled = on
+        if self.conn then self.conn:Disconnect(); self.conn = nil end
+        if on then
+            self.conn = RunService.Heartbeat:Connect(function()
+                if not self.enabled then return end
+                local char = Player.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if not hum or not hrp then return end
+                local scale = hum:FindFirstChild("BodyHeightScale")
+                if not scale or scale.Value < 1.6 then return end
+                local move = hum.MoveDirection
+                if move.Magnitude > 0 then
+                    hrp.Velocity = Vector3.new(move.X * self.speed, hrp.Velocity.Y, move.Z * self.speed)
+                end
+            end)
+        end
+    end,
+    setSpeed = function(self, v)
+        self.speed = tonumber(v) or 34
+        Config.set("slider:Giant Potion Speed", self.speed)
+    end
+}
+
+-- =====================================================================
+-- FEATURE 5: Anti Bee (Gamma Hub exact)
+-- =====================================================================
+local AntiBee = {
+    enabled = false,
+    conns = {},
+    originalMoveFunction = nil,
+    controlsProtected = false,
+    badLightingNames = { Blue = true, DiscoEffect = true, BeeBlur = true, ColorCorrection = true },
+
+    set = function(self, on)
+        self.enabled = on
+        if on then
+            for _, c in ipairs(self.conns) do c:Disconnect() end
+            self.conns = {}
+
+            for _, obj in ipairs(Lighting:GetDescendants()) do
+                if self.badLightingNames[obj.Name] then obj:Destroy() end
+            end
+            table.insert(self.conns, Lighting.DescendantAdded:Connect(function(obj)
+                if self.enabled and self.badLightingNames[obj.Name] then obj:Destroy() end
+            end))
+
+            self:protectControls()
+            self:blockInverse()
+
+            local accInv = 0
+            table.insert(self.conns, RunService.Heartbeat:Connect(function(dt)
+                if not self.enabled then return end
+                accInv = accInv + dt
+                if accInv >= 0.25 then
+                    accInv = 0
+                    self:blockInverse()
+                    local cam = workspace.CurrentCamera
+                    if cam then
+                        local cx, cy, cz = cam.CFrame:ToOrientation()
+                        if math.abs(cx) > math.pi * 0.5 + 0.1 then
+                            cam.CFrame = CFrame.new(cam.CFrame.Position) * CFrame.fromOrientation(0, cy, 0)
+                        end
+                    end
+                end
+            end))
+
+            local function watchInverseAdds(parent)
+                if not parent then return end
+                table.insert(self.conns, parent.DescendantAdded:Connect(function(desc)
+                    if not self.enabled then return end
+                    self:clearInverseAttrs(desc)
+                    local low = desc.Name:lower()
+                    if (low:find("inverse") or low:find("invert") or low:find("flipcontrol")) and
+                       (desc:IsA("LocalScript") or desc:IsA("Script")) then
+                        desc.Disabled = true
+                        desc:Destroy()
+                    end
+                end))
+            end
+
+            local lp = Player
+            table.insert(self.conns, lp.CharacterAdded:Connect(function(c)
+                task.wait(0.05)
+                if self.enabled then
+                    self:blockInverse()
+                    watchInverseAdds(c)
+                end
+            end))
+            watchInverseAdds(lp)
+            if lp.Character then watchInverseAdds(lp.Character) end
+            watchInverseAdds(lp.PlayerScripts)
+            local pg = lp:FindFirstChildOfClass("PlayerGui")
+            if pg then watchInverseAdds(pg) end
+            table.insert(self.conns, lp.ChildAdded:Connect(function(ch)
+                if ch:IsA("PlayerGui") then watchInverseAdds(ch) end
+            end))
+
+        else
+            self.enabled = false
+            self:restoreControls()
+            for _, c in ipairs(self.conns) do c:Disconnect() end
+            self.conns = {}
+        end
+    end,
+
+    protectControls = function(self)
+        if self.controlsProtected then return end
+        pcall(function()
+            local lp = Player
+            local PlayerModule = lp.PlayerScripts:FindFirstChild("PlayerModule")
+            if not PlayerModule then return end
+            local Controls = require(PlayerModule):GetControls()
+            if not Controls then return end
+            if not self.originalMoveFunction then
+                self.originalMoveFunction = Controls.moveFunction
+            end
+            local function protectedMove(...)
+                if self.originalMoveFunction then
+                    return self.originalMoveFunction(...)
+                end
+            end
+            table.insert(self.conns, RunService.Heartbeat:Connect(function()
+                if self.enabled and Controls.moveFunction ~= protectedMove then
+                    Controls.moveFunction = protectedMove
+                end
+            end))
+            Controls.moveFunction = protectedMove
+            self.controlsProtected = true
+        end)
+    end,
+
+    restoreControls = function(self)
+        if not self.controlsProtected then return end
+        pcall(function()
+            local lp = Player
+            local PlayerModule = lp.PlayerScripts:FindFirstChild("PlayerModule")
+            if not PlayerModule then return end
+            local Controls = require(PlayerModule):GetControls()
+            if Controls and self.originalMoveFunction then
+                Controls.moveFunction = self.originalMoveFunction
+                self.controlsProtected = false
+            end
+        end)
+    end,
+
+    clearInverseAttrs = function(obj)
+        if not obj then return end
+        local inverseNames = {"Inverse","inverse","Inverted","inverted","InverseControls","FlipControls","ReverseControls","IsInverted","isInverted","ControlsInverted","InvertMovement","FlipMovement","Reversed","reversed","flipcontrols","reversecontrols"}
+        for _, name in ipairs(inverseNames) do
+            if obj:GetAttribute(name) ~= nil then
+                obj:SetAttribute(name, nil)
+            end
+        end
+    end,
+
+    blockInverse = function(self)
+        pcall(function()
+            local lp = Player
+            local char = lp.Character
+            if char then
+                self:clearInverseAttrs(char)
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                if hrp then self:clearInverseAttrs(hrp) end
+                if hum then self:clearInverseAttrs(hum) end
+                for _, child in ipairs(char:GetChildren()) do
+                    if child:IsA("LocalScript") or child:IsA("Script") then
+                        local low = child.Name:lower()
+                        if low:find("inverse") or low:find("invert") or low:find("flipcontrol") then
+                            child.Disabled = true
+                            child:Destroy()
+                        end
+                    end
+                end
+            end
+            for _, container in ipairs({lp.PlayerScripts, lp:FindFirstChildOfClass("PlayerGui")}) do
+                if container then
+                    for _, child in ipairs(container:GetChildren()) do
+                        if child:IsA("LocalScript") or child:IsA("Script") then
+                            local low = child.Name:lower()
+                            if low:find("inverse") or low:find("invert") or low:find("flipcontrol") then
+                                child.Disabled = true
+                                child:Destroy()
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+}
+
+-- =====================================================================
+-- FEATURE 6: Mine ESP (Gamma Hub exact)
+-- =====================================================================
+local MineESP = (function()
+    local M = {}
+    local SUBSPACE_FOLDER = "ToolsAdds"
+    local subspaceData    = {}
+    local subspaceEnabled = false
+    local subspaceConns   = {}
+
+    local function _smOwnerLabel(mineName)
+        local userName = mineName:match("SubspaceTripmine(.+)")
+        if not userName then return "Unknown" end
+        local foundPlayer = Players:FindFirstChild(userName)
+        local displayName = foundPlayer and foundPlayer.DisplayName or userName
+        return string.format("%s (@%s)", displayName, userName)
+    end
+
+    local _SM_COLOR = Color3.fromRGB(255, 80, 80)
+
+    local function _smCreateESP(mine)
+        local ownerLabel = _smOwnerLabel(mine.Name)
+        local col = _SM_COLOR
+
+        local selectionBox = Instance.new("SelectionBox")
+        selectionBox.Name                = "ESP_Hitbox"
+        selectionBox.Adornee             = mine
+        selectionBox.Color3              = col
+        selectionBox.LineThickness       = 0.06
+        selectionBox.SurfaceColor3       = Color3.fromRGB(0, 0, 0)
+        selectionBox.SurfaceTransparency = 1
+        selectionBox.Parent              = mine
+
+        local billboardGui = Instance.new("BillboardGui")
+        billboardGui.Name        = "ESP_Label"
+        billboardGui.Adornee     = mine
+        billboardGui.Size        = UDim2.new(0, 260, 0, 50)
+        billboardGui.StudsOffset = Vector3.new(0, 2.5, 0)
+        billboardGui.AlwaysOnTop = true
+        billboardGui.Parent      = mine
+
+        local textLabel = Instance.new("TextLabel")
+        textLabel.Size                   = UDim2.new(1, 0, 1, 0)
+        textLabel.BackgroundTransparency = 1
+        textLabel.Text                   = ownerLabel .. "'s Mine"
+        textLabel.TextColor3             = col
+        textLabel.TextStrokeColor3       = Color3.fromRGB(0, 0, 0)
+        textLabel.TextStrokeTransparency = 0
+        textLabel.Font                   = Enum.Font.GothamBold
+        textLabel.TextSize               = 15
+        textLabel.Parent                 = billboardGui
+
+        return { selectionBox = selectionBox, billboardGui = billboardGui, mine = mine, textLabel = textLabel }
+    end
+
+    local function _smClearAll()
+        for _, data in pairs(subspaceData) do
+            if data.selectionBox and data.selectionBox.Parent then data.selectionBox:Destroy() end
+            if data.billboardGui and data.billboardGui.Parent then data.billboardGui:Destroy() end
+        end
+        table.clear(subspaceData)
+    end
+
+    local function _smIsMine(obj)
+        return obj:IsA("BasePart") and obj.Name:match("^SubspaceTripmine") ~= nil
+    end
+
+    local function _smTryAdd(obj)
+        if not subspaceEnabled then return end
+        if not _smIsMine(obj) then return end
+        if subspaceData[obj] then return end
+        subspaceData[obj] = _smCreateESP(obj)
+    end
+
+    local function _smRemove(obj)
+        local data = subspaceData[obj]
+        if not data then return end
+        if data.selectionBox and data.selectionBox.Parent then data.selectionBox:Destroy() end
+        if data.billboardGui and data.billboardGui.Parent then data.billboardGui:Destroy() end
+        subspaceData[obj] = nil
+    end
+
+    local function _smDisconnect()
+        for _, c in ipairs(subspaceConns) do pcall(function() c:Disconnect() end) end
+        subspaceConns = {}
+    end
+
+    local function _smBindFolder(folder)
+        table.insert(subspaceConns, folder.ChildAdded:Connect(function(obj)
+            if subspaceEnabled then _smTryAdd(obj) end
+        end))
+        table.insert(subspaceConns, folder.ChildRemoved:Connect(function(obj)
+            _smRemove(obj)
+        end))
+        for _, obj in ipairs(folder:GetChildren()) do _smTryAdd(obj) end
+    end
+
+    local function _smEnable()
+        if subspaceEnabled then return end
+        subspaceEnabled = true
+        local folder = workspace:FindFirstChild(SUBSPACE_FOLDER)
+        if folder then _smBindFolder(folder) end
+        table.insert(subspaceConns, workspace.ChildAdded:Connect(function(child)
+            if subspaceEnabled and child.Name == SUBSPACE_FOLDER then
+                _smBindFolder(child)
+            end
+        end))
+        for _, obj in ipairs(workspace:GetChildren()) do
+            if _smIsMine(obj) then _smTryAdd(obj) end
+        end
+    end
+
+    local function _smDisable()
+        if not subspaceEnabled then return end
+        subspaceEnabled = false
+        _smDisconnect()
+        _smClearAll()
+    end
+
+    function M.set(on)
+        if on then _smEnable() else _smDisable() end
+    end
+    return M
+end)()
+
+-- =====================================================================
+-- FEATURE 7: Anti Ragdoll
+-- =====================================================================
+local AntiRagdoll = {
+    enabled = false,
+    conn = nil,
+    cooldown = 0,
+    set = function(self, on)
+        self.enabled = on
+        if self.conn then self.conn:Disconnect(); self.conn = nil end
+        if on then
+            self.conn = RunService.Heartbeat:Connect(function()
+                if not self.enabled then return end
+                local char = Player.Character
+                if not char then return end
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                if not hum or hum.Health <= 0 then return end
+                local state = hum:GetState()
+                if state == Enum.HumanoidStateType.Physics or state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.FallingDown then
+                    if tick() - self.cooldown > 0.15 then
+                        self.cooldown = tick()
+                        pcall(function()
+                            hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+                            local root = char:FindFirstChild("HumanoidRootPart")
+                            if root then
+                                root.Velocity = Vector3.zero
+                                root.RotVelocity = Vector3.zero
+                            end
+                            for _, obj in ipairs(char:GetDescendants()) do
+                                if obj:IsA("Motor6D") then obj.Enabled = true end
+                                if obj:IsA("Constraint") then obj.Enabled = true end
+                            end
+                            workspace.CurrentCamera.CameraSubject = hum
+                            local PM = Player.PlayerScripts:FindFirstChild("PlayerModule")
+                            if PM then
+                                local CM = require(PM:FindFirstChild("ControlModule"))
+                                if CM then CM:Enable() end
+                            end
+                            hum.AutoRotate = true
+                            hum.PlatformStand = false
+                            hum.Sit = false
+                        end)
+                    end
+                end
+            end)
+        end
+    end
+}
+
+-- =====================================================================
+-- FEATURE 8: AUTO GRAB UI (with shadow removed & drag fixed)
+-- =====================================================================
+
+local StealRadius = 55
+
+local Steal = {
+    AutoStealEnabled = false,
+    StealRadius = StealRadius,
+    StealDuration = 0.1,
+    Mode = "half",
+    HalfFireRange = 10,
+    HalfHoldMin = 1.3,
+    HalfHoldMax = 2.6,
+    HalfEntryDelay = 0.3,
+    Data = {}
+}
+local isStealing = false
+local stealStartTime = nil
+local stealEndTime = nil
+local stealCompleted = false
+local autoConn = nil
+
+local progressFill, progressTitle
+
+local function isMyPlotByName(plotName)
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return false end
+    local plot = plots:FindFirstChild(plotName)
+    if not plot then return false end
+    local sign = plot:FindFirstChild("PlotSign")
+    if sign then
+        local yb = sign:FindFirstChild("YourBase")
+        if yb and yb:IsA("BillboardGui") then return yb.Enabled == true end
+    end
+    return false
+end
+
+local function findNearestPrompt()
+    local char = Player.Character
+    if not char then return nil end
+    local root = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+    if not root then return nil end
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return nil end
+    local nearest, dist = nil, math.huge
+    for _, plot in ipairs(plots:GetChildren()) do
+        if plot:IsA("Model") and not isMyPlotByName(plot.Name) then
+            local pods = plot:FindFirstChild("AnimalPodiums")
+            if pods then
+                for _, pod in ipairs(pods:GetChildren()) do
+                    local base = pod:FindFirstChild("Base")
+                    local sp = base and base:FindFirstChild("Spawn")
+                    if sp then
+                        local d = (sp.Position - root.Position).Magnitude
+                        if d <= Steal.StealRadius and d < dist then
+                            local found = nil
+                            local att = sp:FindFirstChild("PromptAttachment")
+                            if att then
+                                for _, pr in ipairs(att:GetChildren()) do
+                                    if pr:IsA("ProximityPrompt") and pr.ActionText and pr.ActionText:find("Steal") then found = pr end
+                                end
+                            end
+                            if not found then
+                                for _, pr in ipairs(sp:GetDescendants()) do
+                                    if pr:IsA("ProximityPrompt") and pr.ActionText and pr.ActionText:find("Steal") then found = pr end
+                                end
+                            end
+                            if found then nearest, dist = found, d end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nearest
+end
+
+local function _promptDist(prompt)
+    local char = Player.Character
+    if not char then return math.huge end
+    local root = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+    if not root then return math.huge end
+    local part = prompt.Parent
+    if part and part:IsA("Attachment") then part = part.Parent end
+    if part and part:IsA("BasePart") then return (part.Position - root.Position).Magnitude end
+    local ok, cf = pcall(function() return prompt.Parent and prompt.Parent.WorldPosition end)
+    if ok and cf then return (cf - root.Position).Magnitude end
+    return math.huge
+end
+
+local function executeSteal(prompt)
+    if isStealing then return end
+    if not Steal.Data[prompt] then
+        Steal.Data[prompt] = {hold = {}, trigger = {}, ready = true}
+        if getconnections then
+            for _, c in ipairs(getconnections(prompt.PromptButtonHoldBegan)) do
+                if c.Function then table.insert(Steal.Data[prompt].hold, c.Function) end
+            end
+            for _, c in ipairs(getconnections(prompt.Triggered)) do
+                if c.Function then table.insert(Steal.Data[prompt].trigger, c.Function) end
+            end
+        end
+    end
+    local data = Steal.Data[prompt]
+    if not data.ready then return end
+    data.ready = false
+    isStealing = true
+    stealCompleted = false
+    stealStartTime = tick()
+    stealEndTime = nil
+
+    task.spawn(function()
+        for _, fn in ipairs(data.hold) do task.spawn(fn) end
+        task.wait(Steal.HalfHoldMin)
+        local inRange = _promptDist(prompt) <= Steal.HalfFireRange
+        while true do
+            local el = tick() - stealStartTime
+            if el > Steal.HalfHoldMax or not prompt.Parent then break end
+            if _promptDist(prompt) <= Steal.HalfFireRange then
+                if not inRange then task.wait(Steal.HalfEntryDelay) end
+                for _, fn in ipairs(data.trigger) do task.spawn(fn) end
+                break
+            end
+            task.wait()
+        end
+        stealCompleted = true
+        stealEndTime = tick()
+        task.wait(0.5)
+        data.ready = true
+        isStealing = false
+        stealCompleted = false
+    end)
+end
+
+local function startAutoSteal()
+    if autoConn then return end
+    autoConn = RunService.Heartbeat:Connect(function()
+        if not Steal.AutoStealEnabled or isStealing then return end
+        local p = findNearestPrompt()
+        if p then executeSteal(p) end
+    end)
+end
+
+local function stopAutoSteal()
+    if autoConn then
+        autoConn:Disconnect()
+        autoConn = nil
+    end
+end
+
+-- ============================================================
+-- AUTO GRAB UI (shadow removed, drag only on bar)
+-- ============================================================
+local AutoGrab = {
+    enabled = false,
+    barGui = nil,
+    bar = nil,
+    fill = nil,
+    title = nil,
+    radiusBox = nil,
+    bgImage = nil,
+    currentImageId = "119497951140153",
+}
+
+function AutoGrab:createUI()
+    if self.barGui then return end
+    local barGui = Instance.new("ScreenGui")
+    barGui.Name = "AutoGrabBar"
+    barGui.IgnoreGuiInset = true
+    barGui.ResetOnSpawn = false
+    barGui.DisplayOrder = 999
+    barGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    barGui.Parent = PlayerGui
+    self.barGui = barGui
+
+    local bar = Instance.new("TextButton")
+    bar.Name = "StealBar"
+    bar.ZIndex = 10
+    bar.ClipsDescendants = true
+    bar.Position = UDim2.new(0.5,-142,0,128)
+    bar.Size = UDim2.new(0,285,0,32)
+    bar.BackgroundColor3 = Color3.fromRGB(5,5,6)
+    bar.BackgroundTransparency = 1
+    bar.BorderSizePixel = 0
+    bar.Text = ""
+    bar.AutoButtonColor = false
+    bar.Parent = barGui
+    self.bar = bar
+    local corner2 = Instance.new("UICorner")
+    corner2.CornerRadius = UDim.new(0,14)
+    corner2.Parent = bar
+
+    local bgImg = Instance.new("ImageLabel")
+    bgImg.Name = "BackgroundImage"
+    bgImg.ZIndex = 1
+    bgImg.Size = UDim2.new(1,0,1,0)
+    bgImg.BackgroundTransparency = 1
+    bgImg.Image = "rbxassetid://" .. self.currentImageId
+    bgImg.ScaleType = Enum.ScaleType.Stretch
+    bgImg.Parent = bar
+    self.bgImage = bgImg
+    local cornerImg = Instance.new("UICorner")
+    cornerImg.CornerRadius = UDim.new(0,14)
+    cornerImg.Parent = bgImg
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(210,210,215)
+    stroke.Thickness = 1.4
+    stroke.Transparency = 0.18
+    stroke.Parent = bar
+
+    local fill = Instance.new("Frame")
+    fill.Name = "Fill"
+    fill.ZIndex = 2
+    fill.Size = UDim2.new(0,0,1,0)
+    fill.BackgroundColor3 = Color3.fromRGB(255,0,0)
+    fill.BackgroundTransparency = 0.6
+    fill.BorderSizePixel = 0
+    fill.Parent = bar
+    self.fill = fill
+    progressFill = fill
+    local cornerFill = Instance.new("UICorner")
+    cornerFill.CornerRadius = UDim.new(0,14)
+    cornerFill.Parent = fill
+
+    local title = Instance.new("TextLabel")
+    title.Name = "Title"
+    title.ZIndex = 3
+    title.Position = UDim2.new(0,12,0,0)
+    title.Size = UDim2.new(1,-130,1,0)
+    title.BackgroundTransparency = 1
+    title.Text = "x7 GRAB  |  0%"
+    title.TextColor3 = Color3.fromRGB(255,50,50)
+    title.TextSize = 12
+    title.Font = Enum.Font.GothamBlack
+    title.TextStrokeTransparency = 0.45
+    title.Parent = bar
+    self.title = title
+    progressTitle = title
+
+    local radiusLabel = Instance.new("TextLabel")
+    radiusLabel.Name = "RadiusLabel"
+    radiusLabel.ZIndex = 3
+    radiusLabel.Position = UDim2.new(1,-70,0,0)
+    radiusLabel.Size = UDim2.new(0,20,1,0)
+    radiusLabel.BackgroundTransparency = 1
+    radiusLabel.Text = "R"
+    radiusLabel.TextColor3 = Color3.fromRGB(255,50,50)
+    radiusLabel.TextSize = 12
+    radiusLabel.Font = Enum.Font.GothamBlack
+    radiusLabel.TextXAlignment = Enum.TextXAlignment.Right
+    radiusLabel.Parent = bar
+
+    local radiusBox = Instance.new("TextBox")
+    radiusBox.Name = "RadiusBox"
+    radiusBox.ZIndex = 3
+    radiusBox.Position = UDim2.new(1,-45,0.5,-15)
+    radiusBox.Size = UDim2.new(0,45,0,30)
+    radiusBox.BackgroundColor3 = Color3.fromRGB(40,10,10)
+    radiusBox.BorderSizePixel = 0
+    radiusBox.Text = tostring(StealRadius)
+    radiusBox.TextColor3 = Color3.fromRGB(255,80,80)
+    radiusBox.TextSize = 13
+    radiusBox.Font = Enum.Font.GothamBlack
+    radiusBox.ClearTextOnFocus = false
+    radiusBox.Parent = bar
+    self.radiusBox = radiusBox
+    local cornerBox = Instance.new("UICorner")
+    cornerBox.CornerRadius = UDim.new(0,12)
+    cornerBox.Parent = radiusBox
+    local strokeBox = Instance.new("UIStroke")
+    strokeBox.Color = Color3.fromRGB(255,50,50)
+    strokeBox.Thickness = 1.5
+    strokeBox.Transparency = 0.3
+    strokeBox.Parent = radiusBox
+
+    radiusBox.FocusLost:Connect(function()
+        local val = tonumber(radiusBox.Text)
+        if val and val > 0 then
+            StealRadius = math.clamp(math.floor(val), 1, 500)
+            Steal.StealRadius = StealRadius
+            radiusBox.Text = tostring(StealRadius)
+            Config.set("steal_radius", StealRadius)
+        else
+            radiusBox.Text = tostring(StealRadius)
+        end
+    end)
+
+    -- Drag: only on bar
+    local dragging = false
+    local dragStart, startPos
+    bar.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = inp.Position
+            startPos = bar.Position
+            inp.Changed:Connect(function()
+                if inp.UserInputState == Enum.InputState.End then dragging = false end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if not dragging then return end
+        if inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then
+            local dx = inp.Position.X - dragStart.X
+            local dy = inp.Position.Y - dragStart.Y
+            local cam = workspace.CurrentCamera
+            local vp = cam and cam.ViewportSize or Vector2.new(1000,1000)
+            local sz = bar.AbsoluteSize
+            local newXScalePx = startPos.X.Scale * vp.X
+            local newX = math.clamp(newXScalePx + startPos.X.Offset + dx, sz.X/2, vp.X - sz.X/2)
+            local newY = math.clamp(startPos.Y.Scale * vp.Y + startPos.Y.Offset + dy, 0, vp.Y - sz.Y)
+            bar.Position = UDim2.new(startPos.X.Scale, newX - newXScalePx, startPos.Y.Scale, newY - startPos.Y.Scale * vp.Y)
+        end
+    end)
+
+    -- Progress update
+    local _lastPct = 0
+    local _visualSpeed = 0.35
+    local _decaySpeed = 1.5
+    local strokeUI = stroke
+
+    RunService.RenderStepped:Connect(function(dt)
+        local targetPct = 0
+        if isStealing and stealStartTime then
+            if stealCompleted then
+                local timeSinceComplete = tick() - (stealEndTime or tick())
+                if timeSinceComplete < 0.3 then
+                    targetPct = 1
+                else
+                    targetPct = math.max(0, 1 - (timeSinceComplete - 0.3) * _decaySpeed)
+                end
+            else
+                local rawPct = math.clamp((tick() - stealStartTime) / math.max(Steal.HalfHoldMin, 0.01), 0, 1)
+                targetPct = rawPct
+            end
+        else
+            targetPct = 0
+        end
+        _lastPct = _lastPct + (targetPct - _lastPct) * math.min(dt * _visualSpeed * 60, 1)
+        local f = math.clamp(_lastPct, 0, 1)
+        fill.Size = UDim2.new(f, 0, 1, 0)
+        title.Text = "x7 GRAB  |  " .. math.floor(f * 100) .. "%"
+
+        local isFull = (f >= 1 and stealCompleted)
+        if isFull then
+            fill.BackgroundColor3 = Color3.fromRGB(0, 255, 85)
+            fill.BackgroundTransparency = 0.35
+            if strokeUI then
+                strokeUI.Color = Color3.fromRGB(0, 255, 85)
+                strokeUI.Thickness = 2.5
+                strokeUI.Transparency = 0
+            end
+        else
+            fill.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+            fill.BackgroundTransparency = 0.6
+            if strokeUI then
+                strokeUI.Color = Color3.fromRGB(210, 210, 215)
+                strokeUI.Thickness = 1.4
+                strokeUI.Transparency = 0.18
+            end
+        end
+    end)
+
+    barGui.Enabled = false
+end
+
+function AutoGrab:show()
+    if not self.barGui then self:createUI() end
+    self.barGui.Enabled = true
+end
+
+function AutoGrab:hide()
+    if self.barGui then self.barGui.Enabled = false end
+end
+
+function AutoGrab:setImage(imageId)
+    self.currentImageId = imageId
+    if self.bgImage then
+        self.bgImage.Image = "rbxassetid://" .. imageId
+    end
+end
+
+function AutoGrab:set(on)
+    self.enabled = on
+    if on then
+        Steal.AutoStealEnabled = true
+        self:show()
+        startAutoSteal()
+    else
+        Steal.AutoStealEnabled = false
+        self:hide()
+        stopAutoSteal()
+        isStealing = false
+        stealCompleted = false
+        stealStartTime = nil
+        stealEndTime = nil
+        if progressFill then progressFill.Size = UDim2.new(0,0,1,0) end
+        if progressTitle then progressTitle.Text = "x7 GRAB  |  0%" end
+    end
+    Config.set("auto_grab_enabled", on)
+end
+
+-- Load saved radius
+StealRadius = Config.get("steal_radius", 55)
+Steal.StealRadius = StealRadius
+
+-- =====================================================================
+-- X7 HELPER UI (MAIN MENU) – with image saving & Ronaldo
+-- =====================================================================
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "X7Helper"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = PlayerGui
+
+-- Image IDs
+local IMAGES = {
+    default = "119497951140153",
+    neymar  = "117271319286952",
+    goat    = "106804110846069",   -- Messi (was 🐐)
+    ronaldo = "131271564990932"
+}
+local currentImageId = Config.get("selected_image", IMAGES.default)
+
+-- Main Button
+local Button = Instance.new("ImageButton")
+Button.Parent = ScreenGui
+Button.Size = UDim2.new(0,65,0,65)
+Button.Position = UDim2.new(0.5,0,0.5,0)
+Button.AnchorPoint = Vector2.new(0.5,0.5)
+Button.BackgroundTransparency = 1
+Button.Image = "rbxassetid://" .. currentImageId
+Button.ScaleType = Enum.ScaleType.Fit
+
+local ButtonCorner = Instance.new("UICorner")
+ButtonCorner.Parent = Button
+ButtonCorner.CornerRadius = UDim.new(0,18)
+
+local ButtonStroke = Instance.new("UIStroke")
+ButtonStroke.Parent = Button
+ButtonStroke.Color = Color3.fromRGB(255,60,60)
+ButtonStroke.Thickness = 2
+
+-- Menu background
+local Menu = Instance.new("ImageLabel")
+Menu.Parent = ScreenGui
+Menu.Size = UDim2.new(0,330,0,440)
+Menu.Position = UDim2.new(0.5,-165,0.25,0)
+Menu.BackgroundTransparency = 1
+Menu.Image = "rbxassetid://" .. currentImageId
+Menu.ScaleType = Enum.ScaleType.Stretch
+Menu.Visible = false
+
+local MenuCorner = Instance.new("UICorner")
+MenuCorner.Parent = Menu
+MenuCorner.CornerRadius = UDim.new(0,20)
+
+local MenuStroke = Instance.new("UIStroke")
+MenuStroke.Parent = Menu
+MenuStroke.Color = Color3.fromRGB(255,0,0)
+MenuStroke.Thickness = 3
+
+-- Dark overlay
+local Holder = Instance.new("Frame")
+Holder.Parent = Menu
+Holder.Size = UDim2.new(1,0,1,0)
+Holder.BackgroundColor3 = Color3.fromRGB(20,0,0)
+Holder.BackgroundTransparency = 0.25
+
+local HolderCorner = Instance.new("UICorner")
+HolderCorner.Parent = Holder
+HolderCorner.CornerRadius = UDim.new(0,20)
+
+-- Title
+local Title = Instance.new("TextLabel")
+Title.Parent = Holder
+Title.Size = UDim2.new(1,-50,0,45)
+Title.Position = UDim2.new(0,15,0,5)
+Title.BackgroundTransparency = 1
+Title.Text = "x7 Helper"
+Title.TextColor3 = Color3.fromRGB(255,80,80)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 26
+Title.TextXAlignment = Enum.TextXAlignment.Left
+
+-- Minus button
+local Minus = Instance.new("TextButton")
+Minus.Parent = Holder
+Minus.Size = UDim2.new(0,35,0,35)
+Minus.Position = UDim2.new(1,-45,0,8)
+Minus.Text = "-"
+Minus.TextColor3 = Color3.new(1,1,1)
+Minus.Font = Enum.Font.GothamBold
+Minus.TextSize = 25
+Minus.BackgroundColor3 = Color3.fromRGB(180,0,0)
+
+local MinusCorner = Instance.new("UICorner")
+MinusCorner.Parent = Minus
+MinusCorner.CornerRadius = UDim.new(0,10)
+
+-- Gear button
+local Gear = Instance.new("TextButton")
+Gear.Parent = Holder
+Gear.Size = UDim2.new(0,35,0,35)
+Gear.Position = UDim2.new(1,-90,0,8)
+Gear.Text = "⚙"
+Gear.TextColor3 = Color3.new(1,1,1)
+Gear.Font = Enum.Font.GothamBold
+Gear.TextSize = 22
+Gear.BackgroundColor3 = Color3.fromRGB(80,0,0)
+
+local GearCorner = Instance.new("UICorner")
+GearCorner.Parent = Gear
+GearCorner.CornerRadius = UDim.new(0,10)
+
+-- Profile switcher popup (now 4 options)
+local ProfileMenu = Instance.new("Frame")
+ProfileMenu.Parent = Holder
+ProfileMenu.Size = UDim2.new(0,150,0,130)  -- slightly taller for 4th option
+ProfileMenu.Position = UDim2.new(1,-158,0,48)
+ProfileMenu.BackgroundColor3 = Color3.fromRGB(20,0,0)
+ProfileMenu.BackgroundTransparency = 0.1
+ProfileMenu.Visible = false
+ProfileMenu.ZIndex = 10
+
+local ProfileCorner = Instance.new("UICorner")
+ProfileCorner.Parent = ProfileMenu
+ProfileCorner.CornerRadius = UDim.new(0,10)
+
+local ProfileStroke = Instance.new("UIStroke")
+ProfileStroke.Parent = ProfileMenu
+ProfileStroke.Color = Color3.fromRGB(255,0,0)
+ProfileStroke.Thickness = 2
+
+local profileOptions = {
+    { label = "Lamine Yamal", id = IMAGES.default },
+    { label = "Neymar",       id = IMAGES.neymar },
+    { label = "Messi",        id = IMAGES.goat },   -- renamed
+    { label = "Ronaldo",      id = IMAGES.ronaldo }
+}
+
+local yProf = 8
+for _, opt in ipairs(profileOptions) do
+    local btn = Instance.new("TextButton")
+    btn.Parent = ProfileMenu
+    btn.Size = UDim2.new(1,-16,0,28)
+    btn.Position = UDim2.new(0,8,0,yProf)
+    btn.BackgroundColor3 = Color3.fromRGB(60,0,0)
+    btn.Text = opt.label
+    btn.TextColor3 = Color3.new(1,1,1)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 14
+    btn.ZIndex = 11
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.Parent = btn
+    btnCorner.CornerRadius = UDim.new(0,6)
+
+    btn.MouseButton1Click:Connect(function()
+        currentImageId = opt.id
+        Button.Image = "rbxassetid://" .. currentImageId
+        Menu.Image = "rbxassetid://" .. currentImageId
+        AutoGrab:setImage(currentImageId)
+        Config.set("selected_image", currentImageId)
+        ProfileMenu.Visible = false
+    end)
+
+    yProf = yProf + 34
+end
+
+Gear.MouseButton1Click:Connect(function()
+    ProfileMenu.Visible = not ProfileMenu.Visible
+end)
+
+-- Scroll area
+local Scroll = Instance.new("ScrollingFrame")
+Scroll.Parent = Holder
+Scroll.Position = UDim2.new(0,10,0,60)
+Scroll.Size = UDim2.new(1,-20,1,-70)
+Scroll.BackgroundTransparency = 1
+Scroll.ScrollBarThickness = 4
+Scroll.CanvasSize = UDim2.new(0,0,0,700)
+
+local Options = {
+    "Auto Destroy Turret",
+    "Anti Gummy Bear",
+    "Aimbot",
+    "Giant Potion Speed",
+    "Anti Bee",
+    "Mine ESP",
+    "Anti Ragdoll",
+    "Auto Grab UI"
+}
+
+local y = 0
+
+for _, name in ipairs(Options) do
+    local Label = Instance.new("TextLabel")
+    Label.Parent = Scroll
+    Label.Size = UDim2.new(0,180,0,35)
+    Label.Position = UDim2.new(0,10,0,y)
+    Label.BackgroundTransparency = 1
+    Label.Text = name
+    Label.TextColor3 = Color3.fromRGB(255,255,255)
+    Label.Font = Enum.Font.GothamBold
+    Label.TextSize = 15
+    Label.TextXAlignment = Enum.TextXAlignment.Left
+
+    local Toggle = Instance.new("TextButton")
+    Toggle.Parent = Scroll
+    Toggle.Size = UDim2.new(0,60,0,28)
+    Toggle.Position = UDim2.new(1,-75,0,y+3)
+    Toggle.BackgroundColor3 = Color3.fromRGB(90,90,90)
+    Toggle.Text = ""
+
+    local ToggleCorner = Instance.new("UICorner")
+    ToggleCorner.Parent = Toggle
+    ToggleCorner.CornerRadius = UDim.new(1,0)
+
+    local Dot = Instance.new("Frame")
+    Dot.Parent = Toggle
+    Dot.Size = UDim2.new(0,22,0,22)
+    Dot.Position = UDim2.new(0,3,0.5,-11)
+    Dot.BackgroundColor3 = Color3.fromRGB(255,255,255)
+
+    local DotCorner = Instance.new("UICorner")
+    DotCorner.Parent = Dot
+    DotCorner.CornerRadius = UDim.new(1,0)
+
+    local Enabled = false
+
+    local function setFeature(on)
+        if name == "Auto Destroy Turret" then
+            AutoTurret.set(on)
+        elseif name == "Anti Gummy Bear" then
+            AntiGummy:setAntiGummy(on)
+        elseif name == "Aimbot" then
+            Aimbot:set(on)
+        elseif name == "Giant Potion Speed" then
+            GiantSpeed:set(on)
+        elseif name == "Anti Bee" then
+            AntiBee:set(on)
+        elseif name == "Mine ESP" then
+            MineESP.set(on)
+        elseif name == "Anti Ragdoll" then
+            AntiRagdoll:set(on)
+        elseif name == "Auto Grab UI" then
+            AutoGrab:set(on)
+        end
+        -- Save toggle state
+        local key = "toggle:" .. name
+        Config.set(key, on)
+    end
+
+    Toggle.MouseButton1Click:Connect(function()
+        Enabled = not Enabled
+        setFeature(Enabled)
+
+        if Enabled then
+            Toggle.BackgroundColor3 = Color3.fromRGB(255,0,0)
+            TweenService:Create(Dot, TweenInfo.new(.15), {
+                Position = UDim2.new(1,-25,0.5,-11)
+            }):Play()
+        else
+            Toggle.BackgroundColor3 = Color3.fromRGB(90,90,90)
+            TweenService:Create(Dot, TweenInfo.new(.15), {
+                Position = UDim2.new(0,3,0.5,-11)
+            }):Play()
+        end
+    end)
+
+    -- Load saved state
+    local savedState = Config.get("toggle:" .. name, false)
+    if savedState then
+        task.defer(function()
+            Enabled = true
+            setFeature(true)
+            Toggle.BackgroundColor3 = Color3.fromRGB(255,0,0)
+            Dot.Position = UDim2.new(1,-25,0.5,-11)
+        end)
+    end
+
+    if name == "Giant Potion Speed" then
+        local SpeedLabel = Instance.new("TextLabel")
+        SpeedLabel.Parent = Scroll
+        SpeedLabel.Size = UDim2.new(0,150,0,20)
+        SpeedLabel.Position = UDim2.new(0,10,0,y+38)
+        SpeedLabel.BackgroundTransparency = 1
+        SpeedLabel.Text = "Speed Value"
+        SpeedLabel.TextColor3 = Color3.fromRGB(255,80,80)
+        SpeedLabel.Font = Enum.Font.GothamBold
+        SpeedLabel.TextSize = 13
+        SpeedLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+        local SpeedBox = Instance.new("TextBox")
+        SpeedBox.Parent = Scroll
+        SpeedBox.Size = UDim2.new(0,110,0,35)
+        SpeedBox.Position = UDim2.new(0,10,0,y+60)
+        SpeedBox.BackgroundColor3 = Color3.fromRGB(45,0,0)
+        SpeedBox.Text = tostring(GiantSpeed.speed)
+        SpeedBox.TextColor3 = Color3.fromRGB(255,255,255)
+        SpeedBox.Font = Enum.Font.GothamBold
+        SpeedBox.TextSize = 16
+        SpeedBox.ClearTextOnFocus = false
+
+        local BoxCorner = Instance.new("UICorner")
+        BoxCorner.Parent = SpeedBox
+        BoxCorner.CornerRadius = UDim.new(0,12)
+
+        local BoxStroke = Instance.new("UIStroke")
+        BoxStroke.Parent = SpeedBox
+        BoxStroke.Color = Color3.fromRGB(255,40,40)
+        BoxStroke.Thickness = 2
+
+        SpeedBox.FocusLost:Connect(function()
+            local val = tonumber(SpeedBox.Text)
+            if val then
+                GiantSpeed:setSpeed(val)
+            else
+                SpeedBox.Text = tostring(GiantSpeed.speed)
+            end
+        end)
+
+        -- Load saved speed
+        local savedSpeed = Config.get("slider:Giant Potion Speed", 34)
+        GiantSpeed.speed = savedSpeed
+        SpeedBox.Text = tostring(savedSpeed)
+
+        y = y + 100
+    else
+        y = y + 45
+    end
+end
+
+Scroll.CanvasSize = UDim2.new(0,0,0,y+40)
+
+Button.MouseButton1Click:Connect(function()
+    Menu.Visible = true
+    Button.Visible = false
+end)
+
+Minus.MouseButton1Click:Connect(function()
+    Menu.Visible = false
+    Button.Visible = true
+end)
+
+-- Button press animation
+local normalSize = UDim2.new(0,65,0,65)
+Button.MouseButton1Down:Connect(function()
+    TweenService:Create(Button, TweenInfo.new(0.1), { Size = UDim2.new(0,58,0,58) }):Play()
+end)
+Button.MouseButton1Up:Connect(function()
+    TweenService:Create(Button, TweenInfo.new(0.1), { Size = normalSize }):Play()
+end)
+
+-- =====================================================================
+-- DRAG SYSTEMS (Button + Menu)
+-- =====================================================================
+
+local Dragging = false
+local DragStart, StartPosition
+
+Button.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        Dragging = true
+        DragStart = input.Position
+        StartPosition = Button.Position
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if Dragging and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+        local Delta = input.Position - DragStart
+        Button.Position = UDim2.new(
+            StartPosition.X.Scale,
+            StartPosition.X.Offset + Delta.X,
+            StartPosition.Y.Scale,
+            StartPosition.Y.Offset + Delta.Y
+        )
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        Dragging = false
+    end
+end)
+
+local MenuDragging = false
+local MenuStart, MenuPosition
+
+Holder.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        MenuDragging = true
+        MenuStart = input.Position
+        MenuPosition = Menu.Position
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if MenuDragging and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+        local Delta = input.Position - MenuStart
+        Menu.Position = UDim2.new(
+            MenuPosition.X.Scale,
+            MenuPosition.X.Offset + Delta.X,
+            MenuPosition.Y.Scale,
+            MenuPosition.Y.Offset + Delta.Y
+        )
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        MenuDragging = false
+    end
+end)
+
+-- Apply saved AutoGrab state
+local savedAutoGrab = Config.get("auto_grab_enabled", false)
+if savedAutoGrab then
+    task.defer(function()
+        AutoGrab:set(true)
+        -- Also update the toggle UI for Auto Grab (find the toggle and set it)
+        for _, child in ipairs(Scroll:GetChildren()) do
+            if child:IsA("TextButton") and child.Parent == Scroll then
+                local label = child.Parent:FindFirstChildOfClass("TextLabel")
+                if label and label.Text == "Auto Grab UI" then
+                    -- Find the toggle dot and button
+                    local toggleBtn = child.Parent:FindFirstChildWhichIsA("TextButton")
+                    if toggleBtn then
+                        toggleBtn.BackgroundColor3 = Color3.fromRGB(255,0,0)
+                        local dot = toggleBtn:FindFirstChild("Frame")
+                        if dot then dot.Position = UDim2.new(1,-25,0.5,-11) end
+                    end
+                    break
+                end
+            end
+        end
+    end)
+end
+
+print("✅ X7 Helper – all settings now auto-save (including image)")
